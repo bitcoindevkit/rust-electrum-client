@@ -213,6 +213,28 @@ pub trait ElectrumApi {
 
     /// Tries to pop one queued notification for a new block header that we might have received.
     /// Returns `None` if there are no items in the queue.
+    ///
+    /// With the synchronous client, an RPC call reads from the connection and
+    /// queues notifications received before its response. Popping alone does
+    /// not read from the socket. An idle client can ping before draining the
+    /// queue:
+    ///
+    /// ```no_run
+    /// use electrum_client::{ElectrumApi, Error};
+    /// use std::{thread, time::Duration};
+    ///
+    /// fn watch(client: &impl ElectrumApi) -> Result<(), Error> {
+    ///     let current = client.block_headers_subscribe()?;
+    ///     println!("Current height: {}", current.height);
+    ///     loop {
+    ///         thread::sleep(Duration::from_secs(30));
+    ///         client.ping()?;
+    ///         while let Some(tip) = client.block_headers_pop()? {
+    ///             println!("New tip: {} at {}", tip.header.block_hash(), tip.height);
+    ///         }
+    ///     }
+    /// }
+    /// ```
     fn block_headers_pop(&self) -> Result<Option<HeaderNotification>, Error> {
         self.block_headers_pop_raw()?
             .map(|raw| raw.try_into())

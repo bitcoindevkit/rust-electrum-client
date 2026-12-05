@@ -2012,6 +2012,26 @@ mod test {
     }
 
     #[test]
+    fn ping_queues_header_notification_for_idle_subscriber() {
+        let initial = serde_json::json!({"height": 10, "hex": "00".repeat(80)});
+        let next = serde_json::json!({"height": 11, "hex": "01".repeat(80)});
+        let subscribe_reply = serde_json::json!({"id": 0, "result": initial});
+        let notification = serde_json::json!({
+            "method": "blockchain.headers.subscribe",
+            "params": [next]
+        });
+        let ping_reply = serde_json::json!({"id": 1, "result": null});
+        let stream = MockStream::new(format!("{subscribe_reply}\n{notification}\n{ping_reply}\n"));
+        let client = RawClient::from(stream);
+
+        assert_eq!(client.block_headers_subscribe().unwrap().height, 10);
+        assert!(client.block_headers_pop().unwrap().is_none());
+        client.ping().unwrap();
+        assert_eq!(client.block_headers_pop().unwrap().unwrap().height, 11);
+        assert!(client.block_headers_pop().unwrap().is_none());
+    }
+
+    #[test]
     fn test_block_headers_subscribe() {
         let client = get_test_client();
         let resp = client.block_headers_subscribe().unwrap();
