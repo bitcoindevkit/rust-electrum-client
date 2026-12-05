@@ -141,6 +141,13 @@ impl_to_socket_addrs_domain!((std::net::Ipv6Addr, u16));
 ///
 /// More transport methods can be used by manually creating an instance of this struct with an
 /// arbitrary `S` type.
+///
+/// When you wrap a connected stream with `RawClient::from`, the conversion does not negotiate
+/// the protocol version. Call [`ElectrumApi::protocol_version`] on the new client and make sure
+/// it succeeds before making any other Electrum request. The [Electrum protocol] requires
+/// `server.version` to be the first request on the connection.
+///
+/// [Electrum protocol]: https://electrum-protocol.readthedocs.io/en/latest/protocol-methods.html#server-version
 pub struct RawClient<S>
 where
     S: Read + Write,
