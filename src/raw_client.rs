@@ -150,6 +150,8 @@ where
 
     last_id: AtomicUsize,
     waiting_map: Mutex<HashMap<usize, Sender<ChannelMessage>>>,
+    // Only requests actively waiting to become the reader need a wake-up.
+    reader_waiters: Mutex<Vec<usize>>,
 
     headers: Mutex<VecDeque<RawHeaderNotification>>,
     script_notifications: Mutex<HashMap<ScriptHash, VecDeque<ScriptStatus>>>,
@@ -197,6 +199,7 @@ where
 
             last_id: AtomicUsize::new(0),
             waiting_map: Mutex::new(HashMap::new()),
+            reader_waiters: Mutex::new(Vec::new()),
 
             headers: Mutex::new(VecDeque::new()),
             script_notifications: Mutex::new(HashMap::new()),
@@ -671,8 +674,24 @@ impl<S: Read + Write> RawClient<S> {
 
     fn _reader_thread(&self, until_message: Option<usize>) -> Result<serde_json::Value, Error> {
         let mut raw_resp = String::new();
-        let resp = match self.buf_reader.try_lock() {
-            Ok(mut reader) => {
+        let resp: Result<_, Error> = {
+            // Serialize waiter registration with reader handoff.
+            let mut waiters = self.reader_waiters.lock()?;
+            let mut reader = match self.buf_reader.try_lock() {
+                Ok(reader) => reader,
+                Err(TryLockError::WouldBlock) => {
+                    if let Some(id) = until_message {
+                        if self.waiting_map.lock()?.contains_key(&id) {
+                            waiters.push(id);
+                        }
+                    }
+                    return Err(Error::CouldntLockReader);
+                }
+                Err(TryLockError::Poisoned(e)) => return Err(e.into()),
+            };
+            drop(waiters);
+
+            (|| {
                 trace!(
                     "Starting reader thread with `until_message` = {:?}",
                     until_message
@@ -729,24 +748,7 @@ impl<S: Read + Write> RawClient<S> {
                                 resp_id
                             );
 
-                            // Remove ourselves from the "waiting map"
-                            let mut map = self.waiting_map.lock()?;
-                            map.remove(&resp_id);
-
-                            // If the map is not empty, we select a random thread to become the
-                            // new reader thread.
-                            if let Some(err) = map.values().find_map(|sender| {
-                                sender
-                                    .send(ChannelMessage::WakeUp)
-                                    .map_err(|err| {
-                                        warn!("Unable to wake up a thread, trying some other");
-                                        err
-                                    })
-                                    .err()
-                            }) {
-                                error!("All the threads has failed, giving up");
-                                return Err(err)?;
-                            }
+                            self.waiting_map.lock()?.remove(&resp_id);
 
                             break Ok(resp);
                         }
@@ -773,14 +775,21 @@ impl<S: Read + Write> RawClient<S> {
                         }
                     }
                 }
-            }
-            Err(TryLockError::WouldBlock) => {
-                // If we "WouldBlock" here it means that there's already a reader thread
-                // running somewhere.
-                Err(Error::CouldntLockReader)
-            }
-            Err(TryLockError::Poisoned(e)) => Err(e)?,
+            })()
         };
+
+        // Release the reader before notifying competing requests.
+        {
+            let mut waiters = self.reader_waiters.lock()?;
+            if !waiters.is_empty() {
+                let map = self.waiting_map.lock()?;
+                for id in waiters.drain(..) {
+                    if let Some(sender) = map.get(&id) {
+                        let _ = sender.send(ChannelMessage::WakeUp);
+                    }
+                }
+            }
+        }
 
         let resp = resp?;
         if let Some(err) = resp.get("error") {
@@ -1511,6 +1520,97 @@ mod test {
     fn assert_server_version_request(request: &serde_json::Value) {
         assert_eq!(request["method"], "server.version");
         assert_eq!(request["params"], serde_json::json!(["", ["1.4", "1.6"]]));
+    }
+
+    #[test]
+    fn batch_does_not_wake_inactive_requests() {
+        let data = b"{\"id\":1,\"result\":true}\n".to_vec();
+        let client = RawClient::from(std::io::Cursor::new(data));
+
+        let (first_sender, _first_receiver) = mpsc::channel();
+        let (second_sender, second_receiver) = mpsc::channel();
+
+        {
+            let mut map = client.waiting_map.lock().unwrap();
+            map.insert(1, first_sender);
+            map.insert(2, second_sender);
+        }
+
+        client._reader_thread(Some(1)).unwrap();
+
+        assert!(matches!(
+            second_receiver.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn reader_routes_out_of_order_responses() {
+        let data = b"{\"id\":2,\"result\":22}\n{\"id\":1,\"result\":11}\n".to_vec();
+        let client = RawClient::from(std::io::Cursor::new(data));
+
+        let (sender1, receiver1) = mpsc::channel();
+        let (sender2, receiver2) = mpsc::channel();
+
+        {
+            let mut map = client.waiting_map.lock().unwrap();
+            map.insert(1, sender1);
+            map.insert(2, sender2);
+        }
+
+        assert_eq!(client.recv(&receiver1, 1).unwrap()["result"], 11);
+        assert_eq!(client.recv(&receiver2, 2).unwrap()["result"], 22);
+
+        assert!(client.waiting_map.lock().unwrap().is_empty());
+        assert!(client.reader_waiters.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reader_handoff_wakes_blocked_request() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let data = b"{\"id\":1,\"result\":11}\n{\"id\":2,\"result\":22}\n".to_vec();
+        let client = Arc::new(RawClient::from(std::io::Cursor::new(data)));
+
+        let (sender1, receiver1) = mpsc::channel();
+        let (sender2, receiver2) = mpsc::channel();
+
+        {
+            let mut map = client.waiting_map.lock().unwrap();
+            map.insert(1, sender1);
+            map.insert(2, sender2);
+        }
+
+        let reader = client.buf_reader.lock().unwrap();
+        let other = Arc::clone(&client);
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let worker = std::thread::spawn(move || {
+            let response = other.recv(&receiver2, 2).unwrap();
+            done_tx.send(response).unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        while !client.reader_waiters.lock().unwrap().contains(&2) {
+            assert!(Instant::now() < deadline, "reader registration timed out");
+            std::thread::yield_now();
+        }
+
+        drop(reader);
+
+        assert_eq!(client.recv(&receiver1, 1).unwrap()["result"], 11);
+
+        let response = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader handoff timed out");
+
+        assert_eq!(response["result"], 22);
+        worker.join().unwrap();
+
+        assert!(client.waiting_map.lock().unwrap().is_empty());
+        assert!(client.reader_waiters.lock().unwrap().is_empty());
     }
 
     #[test]
