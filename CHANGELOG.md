@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.3]
+
+### Fixed
+
+- Prevent the `rustls-ring` and `use-rustls-ring` features from also enabling the `rustls` feature and its `aws-lc-rs` provider. Crates that relied on this must now enable `aws-lc-rs` themselves ([#220](https://github.com/bitcoindevkit/rust-electrum-client/pull/220))
+
 ## [0.25.2]
 
 ### Changed
@@ -111,4 +117,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [0.24.1]: https://github.com/bitcoindevkit/rust-electrum-client/compare/0.24.0...0.24.1
 [0.25.0]: https://github.com/bitcoindevkit/rust-electrum-client/compare/0.24.1...0.25.0
 [0.25.1]: https://github.com/bitcoindevkit/rust-electrum-client/compare/0.25.0...0.25.1
-[Unreleased]: https://github.com/bitcoindevkit/rust-electrum-client/compare/0.25.1...HEAD
+[0.25.2]: https://github.com/bitcoindevkit/rust-electrum-client/compare/0.25.1...0.25.2
+[0.25.3]: https://github.com/bitcoindevkit/rust-electrum-client/compare/0.25.2...0.25.3
+[Unreleased]: https://github.com/bitcoindevkit/rust-electrum-client/compare/0.25.3...HEAD
