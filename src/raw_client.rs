@@ -11,7 +11,7 @@ use std::mem::drop;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
 #[allow(unused_imports)]
@@ -149,7 +149,7 @@ where
     buf_reader: Mutex<BufReader<ClonableStream<S>>>,
 
     last_id: AtomicUsize,
-    waiting_map: Mutex<HashMap<usize, Sender<ChannelMessage>>>,
+    waiting_map: WaitingMap,
 
     headers: Mutex<VecDeque<RawHeaderNotification>>,
     script_notifications: Mutex<HashMap<ScriptHash, VecDeque<ScriptStatus>>>,
@@ -598,6 +598,43 @@ enum ChannelMessage {
     Error(Arc<std::io::Error>),
 }
 
+/// The requests that still wait for their reply, by id
+type WaitingMap = Mutex<HashMap<usize, Sender<ChannelMessage>>>;
+
+/// The job of reading from the connection, which one request at a time does for all of them
+///
+/// The other requests block on their channel without a timeout, so the reader must not leave
+/// without telling them. Dropping this hands the job over, which covers every way out, including
+/// an early return and a panic
+struct ReaderTurn<'a, S: Read + Write> {
+    // fields drop in this order: the lock has to be free before the others are woken, because one
+    // that still finds it taken goes back to waiting, with nobody left to wake it again
+    stream: MutexGuard<'a, BufReader<ClonableStream<S>>>,
+    handover: Handover<'a>,
+}
+
+/// Wakes every waiting request when dropped, so that one of them becomes the next reader
+struct Handover<'a>(&'a WaitingMap);
+
+impl Handover<'_> {
+    /// Tells every waiting request that the connection failed and its reply won't come
+    fn fail_all(&self, error: &Arc<std::io::Error>) {
+        let mut waiting = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, sender) in waiting.drain() {
+            // fails only for a caller that already gave up, which needs no error
+            let _ = sender.send(ChannelMessage::Error(error.clone()));
+        }
+    }
+}
+
+impl Drop for Handover<'_> {
+    fn drop(&mut self) {
+        let mut waiting = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // fails only for a caller that already gave up, and nothing else would remove that one
+        waiting.retain(|_, sender| sender.send(ChannelMessage::WakeUp).is_ok());
+    }
+}
+
 impl<S: Read + Write> RawClient<S> {
     // TODO: to enable this we have to find a way to allow concurrent read and writes to the
     // underlying transport struct. This can be done pretty easily for TcpStream because it can be
@@ -671,23 +708,13 @@ impl<S: Read + Write> RawClient<S> {
 
     fn _reader_thread(&self, until_message: Option<usize>) -> Result<serde_json::Value, Error> {
         let mut raw_resp = String::new();
-        let resp = match self.buf_reader.try_lock() {
-            Ok(mut reader) => {
+        let resp = match self.become_reader(until_message) {
+            Ok(mut turn) => {
+                let reader = &mut turn.stream;
                 trace!(
                     "Starting reader thread with `until_message` = {:?}",
                     until_message
                 );
-
-                if let Some(until_message) = until_message {
-                    // If we are trying to start a reader thread but the corresponding sender is
-                    // missing from the map, exit immediately. We might have already received a
-                    // response for that id, but we don't know it yet. Exiting here forces the
-                    // calling code to fallback to the sender-receiver method, and it should find
-                    // a message there waiting for it.
-                    if self.waiting_map.lock()?.get(&until_message).is_none() {
-                        return Err(Error::CouldntLockReader);
-                    }
-                }
 
                 // Loop over every message
                 loop {
@@ -706,14 +733,22 @@ impl<S: Read + Write> RawClient<S> {
                     });
                     if let Err(e) = read_result {
                         let error = Arc::new(e);
-                        for (_, s) in self.waiting_map.lock().unwrap().drain() {
-                            s.send(ChannelMessage::Error(error.clone()))?;
-                        }
+                        turn.handover.fail_all(&error);
                         return Err(Error::SharedIOError(error));
                     }
                     trace!("<== {}", raw_resp);
 
-                    let resp: serde_json::Value = serde_json::from_str(&raw_resp)?;
+                    let resp: serde_json::Value = match serde_json::from_str(&raw_resp) {
+                        Ok(resp) => resp,
+                        Err(e) => {
+                            // this could have been anyone's reply, and whoever it was for would
+                            // wait for it forever, so treat it like a failed read
+                            let error =
+                                std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string());
+                            turn.handover.fail_all(&Arc::new(error));
+                            return Err(e.into());
+                        }
+                    };
 
                     // Normally there is and id, but it's missing for spontaneous notifications
                     // from the server
@@ -729,24 +764,9 @@ impl<S: Read + Write> RawClient<S> {
                                 resp_id
                             );
 
-                            // Remove ourselves from the "waiting map"
-                            let mut map = self.waiting_map.lock()?;
-                            map.remove(&resp_id);
-
-                            // If the map is not empty, we select a random thread to become the
-                            // new reader thread.
-                            if let Some(err) = map.values().find_map(|sender| {
-                                sender
-                                    .send(ChannelMessage::WakeUp)
-                                    .map_err(|err| {
-                                        warn!("Unable to wake up a thread, trying some other");
-                                        err
-                                    })
-                                    .err()
-                            }) {
-                                error!("All the threads has failed, giving up");
-                                return Err(err)?;
-                            }
+                            // Remove ourselves from the "waiting map". Dropping `turn` wakes the
+                            // others
+                            self.waiting_map.lock()?.remove(&resp_id);
 
                             break Ok(resp);
                         }
@@ -756,7 +776,9 @@ impl<S: Read + Write> RawClient<S> {
                             trace!("Reader thread received response for {}", resp_id);
 
                             if let Some(sender) = self.waiting_map.lock()?.remove(&resp_id) {
-                                sender.send(ChannelMessage::Response(resp))?;
+                                if sender.send(ChannelMessage::Response(resp)).is_err() {
+                                    warn!("The caller of {} already gave up", resp_id);
+                                }
                             } else {
                                 warn!("Missing listener for {}", resp_id);
                             }
@@ -774,12 +796,7 @@ impl<S: Read + Write> RawClient<S> {
                     }
                 }
             }
-            Err(TryLockError::WouldBlock) => {
-                // If we "WouldBlock" here it means that there's already a reader thread
-                // running somewhere.
-                Err(Error::CouldntLockReader)
-            }
-            Err(TryLockError::Poisoned(e)) => Err(e)?,
+            Err(e) => Err(e),
         };
 
         let resp = resp?;
@@ -787,6 +804,36 @@ impl<S: Read + Write> RawClient<S> {
             Err(Error::Protocol(err.clone()))
         } else {
             Ok(resp)
+        }
+    }
+
+    /// Makes the request `until_message` the reader, unless there already is one or its reply has
+    /// already been delivered
+    fn become_reader(&self, until_message: Option<usize>) -> Result<ReaderTurn<'_, S>, Error> {
+        // replies are delivered under this lock, so holding it until we have the reader lock means
+        // that no reply can slip in between the check and taking the job
+        let waiting_map = self.waiting_map.lock()?;
+
+        if let Some(until_message) = until_message {
+            // If we are trying to start a reader thread but the corresponding sender is
+            // missing from the map, exit immediately. We might have already received a
+            // response for that id, but we don't know it yet. Exiting here forces the
+            // calling code to fallback to the sender-receiver method, and it should find
+            // a message there waiting for it.
+            if !waiting_map.contains_key(&until_message) {
+                return Err(Error::CouldntLockReader);
+            }
+        }
+
+        match self.buf_reader.try_lock() {
+            Ok(stream) => Ok(ReaderTurn {
+                stream,
+                handover: Handover(&self.waiting_map),
+            }),
+            // If we "WouldBlock" here it means that there's already a reader thread
+            // running somewhere.
+            Err(TryLockError::WouldBlock) => Err(Error::CouldntLockReader),
+            Err(TryLockError::Poisoned(e)) => Err(e)?,
         }
     }
 
@@ -1443,6 +1490,7 @@ mod test {
         io::{self, Cursor, Read, Write},
         str::FromStr,
         sync::{mpsc, Arc, Mutex},
+        thread,
         time::Duration,
     };
 
@@ -2146,5 +2194,234 @@ mod test {
         // Verify the provider was set
         let result = client.server_features();
         assert!(result.is_ok());
+    }
+
+    /// How long a request gets to hear from the reader before the test calls it frozen.
+    const FROZEN: Duration = Duration::from_secs(2);
+
+    fn reply(id: usize) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"result":"reply {id}"}}"#) + "\n"
+    }
+
+    /// Registers `id` as a request that has been sent and waits for its reply.
+    fn register<S: Read + Write>(
+        client: &RawClient<S>,
+        id: usize,
+    ) -> mpsc::Receiver<ChannelMessage> {
+        let (sender, receiver) = mpsc::channel();
+        client.waiting_map.lock().unwrap().insert(id, sender);
+
+        receiver
+    }
+
+    /// Checks that the reader handed over to request 2 and that request 2 then gets its reply.
+    fn assert_request_2_takes_over(
+        client: &RawClient<MockStream>,
+        receiver: &mpsc::Receiver<ChannelMessage>,
+    ) {
+        let message = receiver
+            .recv_timeout(FROZEN)
+            .expect("the reader left without telling the waiting request");
+        assert!(matches!(message, ChannelMessage::WakeUp), "{message:?}");
+
+        let response = client.recv(receiver, 2).unwrap();
+        assert_eq!(response["result"], "reply 2");
+    }
+
+    #[test]
+    fn reply_for_a_caller_that_left_does_not_stop_the_reader() {
+        let responses = reply(3) + &reply(1) + &reply(2);
+        let client = RawClient::from(MockStream::new(responses));
+        let _receiver = register(&client, 1);
+        let receiver = register(&client, 2);
+        drop(register(&client, 3));
+
+        let response = client._reader_thread(Some(1)).unwrap();
+        assert_eq!(response["result"], "reply 1");
+        assert_request_2_takes_over(&client, &receiver);
+    }
+
+    #[test]
+    fn reader_hands_over_past_a_caller_that_left() {
+        let client = RawClient::from(MockStream::new(reply(1) + &reply(2)));
+        let _receiver = register(&client, 1);
+        let receiver = register(&client, 2);
+        drop(register(&client, 3));
+
+        let response = client._reader_thread(Some(1)).unwrap();
+        assert_eq!(response["result"], "reply 1");
+        assert!(
+            !client.waiting_map.lock().unwrap().contains_key(&3),
+            "the caller that left is still in the map"
+        );
+        assert_request_2_takes_over(&client, &receiver);
+    }
+
+    #[test]
+    fn eof_reaches_every_waiting_request_past_a_caller_that_left() {
+        let client = RawClient::from(MockStream::new(""));
+        let receivers = [register(&client, 1), register(&client, 2)];
+        drop(register(&client, 3));
+
+        assert!(matches!(
+            client._reader_thread(Some(1)),
+            Err(Error::SharedIOError(_))
+        ));
+        for receiver in receivers {
+            let message = receiver
+                .recv_timeout(FROZEN)
+                .expect("the reader left without telling the waiting request");
+            assert!(matches!(message, ChannelMessage::Error(_)), "{message:?}");
+        }
+    }
+
+    /// Gives other threads time to block. Too short can only hide a freeze, never fail a test.
+    const SETTLE: Duration = Duration::from_millis(100);
+
+    #[test]
+    fn reader_releases_the_connection_before_waking_others() {
+        // Waking this many requests takes the reader far longer than it takes this thread to react
+        // to the first one. Several rounds cover for a thread that was descheduled at that moment.
+        const WAITING: usize = 50_000;
+        const ROUNDS: usize = 10;
+
+        for _ in 0..ROUNDS {
+            let client = Arc::new(RawClient::from(MockStream::new(reply(1))));
+            let _receiver = register(&client, 1);
+            let (sender, woken) = mpsc::channel();
+            client
+                .waiting_map
+                .lock()
+                .unwrap()
+                .extend((2..WAITING).map(|id| (id, sender.clone())));
+
+            let reader = thread::spawn({
+                let client = client.clone();
+                move || client._reader_thread(Some(1))
+            });
+
+            let message = woken.recv_timeout(FROZEN).expect("nobody was woken");
+            // A woken request that finds the lock taken goes back to waiting, for good.
+            let is_free = client.buf_reader.try_lock().is_ok();
+
+            assert!(matches!(message, ChannelMessage::WakeUp), "{message:?}");
+            assert!(is_free, "woken while the reader still held the lock");
+            assert_eq!(reader.join().unwrap().unwrap()["result"], "reply 1");
+        }
+    }
+
+    #[test]
+    fn request_with_a_delivered_reply_does_not_strand_others() {
+        let client = Arc::new(RawClient::from(MockStream::new(reply(2))));
+        let receiver = register(&client, 2);
+        let (done, finished) = mpsc::channel();
+
+        // Holding the map stops request 1 at the point where it looks up whether its reply has
+        // already been delivered, which it has.
+        let waiting_map = client.waiting_map.lock().unwrap();
+        let delivered = thread::spawn({
+            let client = client.clone();
+            move || client._reader_thread(Some(1))
+        });
+        thread::sleep(SETTLE);
+
+        thread::spawn({
+            let client = client.clone();
+            move || done.send(client.recv(&receiver, 2))
+        });
+        thread::sleep(SETTLE);
+        drop(waiting_map);
+
+        assert!(matches!(
+            delivered.join().unwrap(),
+            Err(Error::CouldntLockReader)
+        ));
+        let response = finished
+            .recv_timeout(FROZEN)
+            .expect("the other request froze")
+            .unwrap();
+        assert_eq!(response["result"], "reply 2");
+    }
+
+    #[test]
+    fn failing_notification_hands_the_reader_over() {
+        let notification = serde_json::json!({
+            "method": "blockchain.scripthash.subscribe",
+            "params": ["00".repeat(32), "00".repeat(32)],
+        });
+        let client = RawClient::from(MockStream::new(format!("{notification}\n{}", reply(2))));
+        let _receiver = register(&client, 1);
+        let receiver = register(&client, 2);
+
+        assert!(matches!(
+            client._reader_thread(Some(1)),
+            Err(Error::NotSubscribed(_))
+        ));
+        assert_request_2_takes_over(&client, &receiver);
+    }
+
+    #[test]
+    fn panicking_reader_wakes_others() {
+        struct PanickingStream;
+
+        impl Read for PanickingStream {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("a panic while reading");
+            }
+        }
+
+        impl Write for PanickingStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let client = Arc::new(RawClient::from(PanickingStream));
+        let _receiver = register(&client, 1);
+        let receiver = register(&client, 2);
+
+        let reader = thread::spawn({
+            let client = client.clone();
+            move || client._reader_thread(Some(1))
+        });
+        assert!(reader.join().is_err());
+
+        let message = receiver
+            .recv_timeout(FROZEN)
+            .expect("the reader left without telling the waiting request");
+        assert!(matches!(message, ChannelMessage::WakeUp), "{message:?}");
+
+        // The panic poisoned the reader lock, so the woken request fails instead of waiting again.
+        assert!(matches!(
+            client.recv(&receiver, 2),
+            Err(Error::IOError(error)) if error.kind() == io::ErrorKind::BrokenPipe
+        ));
+    }
+
+    #[test]
+    fn malformed_line_fails_all_waiting_requests() {
+        let client = RawClient::from(MockStream::new("not json\n"));
+        let _receiver = register(&client, 1);
+        let receiver = register(&client, 2);
+
+        assert!(matches!(
+            client._reader_thread(Some(1)),
+            Err(Error::JSON(_))
+        ));
+        let message = receiver
+            .recv_timeout(FROZEN)
+            .expect("the reader left without telling the waiting request");
+        assert!(
+            matches!(
+                &message,
+                ChannelMessage::Error(error) if error.kind() == io::ErrorKind::InvalidData
+            ),
+            "{message:?}"
+        );
+        assert!(client.waiting_map.lock().unwrap().is_empty());
     }
 }
