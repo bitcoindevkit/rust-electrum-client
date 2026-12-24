@@ -738,7 +738,17 @@ impl<S: Read + Write> RawClient<S> {
                     }
                     trace!("<== {}", raw_resp);
 
-                    let resp: serde_json::Value = serde_json::from_str(&raw_resp)?;
+                    let resp: serde_json::Value = match serde_json::from_str(&raw_resp) {
+                        Ok(resp) => resp,
+                        Err(e) => {
+                            // this could have been anyone's reply, and whoever it was for would
+                            // wait for it forever, so treat it like a failed read
+                            let error =
+                                std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string());
+                            turn.handover.fail_all(&Arc::new(error));
+                            return Err(e.into());
+                        }
+                    };
 
                     // Normally there is and id, but it's missing for spontaneous notifications
                     // from the server
@@ -2390,5 +2400,28 @@ mod test {
             client.recv(&receiver, 2),
             Err(Error::IOError(error)) if error.kind() == io::ErrorKind::BrokenPipe
         ));
+    }
+
+    #[test]
+    fn malformed_line_fails_all_waiting_requests() {
+        let client = RawClient::from(MockStream::new("not json\n"));
+        let _receiver = register(&client, 1);
+        let receiver = register(&client, 2);
+
+        assert!(matches!(
+            client._reader_thread(Some(1)),
+            Err(Error::JSON(_))
+        ));
+        let message = receiver
+            .recv_timeout(FROZEN)
+            .expect("the reader left without telling the waiting request");
+        assert!(
+            matches!(
+                &message,
+                ChannelMessage::Error(error) if error.kind() == io::ErrorKind::InvalidData
+            ),
+            "{message:?}"
+        );
+        assert!(client.waiting_map.lock().unwrap().is_empty());
     }
 }
