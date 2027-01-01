@@ -63,6 +63,7 @@ macro_rules! impl_inner_call {
 
                     if retries_exhausted(failed_attempts, $self.config.retry()) {
                         warn!("call '{}' failed after {} attempts", stringify!($name), failed_attempts);
+                        errors.push(e);
                         return Err(Error::AllAttemptsErrored(errors));
                     }
 
@@ -87,6 +88,7 @@ macro_rules! impl_inner_call {
 
                                     if retries_exhausted(failed_attempts, $self.config.retry()) {
                                         warn!("re-creating client failed after {} attempts", failed_attempts);
+                                        errors.push(e);
                                         return Err(Error::AllAttemptsErrored(errors));
                                     }
 
@@ -468,5 +470,62 @@ mod tests {
         let exhausted = retries_exhausted(2, 2);
 
         assert!(!exhausted)
+    }
+
+    use crate::config::ConfigBuilder;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    /// Serves `good_connections` sessions that answer `server.version` and then drop the
+    /// connection on the next request. Any later connection is dropped right away, so the
+    /// client fails while it negotiates the protocol version.
+    fn spawn_flaky_server(good_connections: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("tcp://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for (n, stream) in listener.incoming().enumerate() {
+                let stream = stream.unwrap();
+                if n >= good_connections {
+                    continue;
+                }
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                writer
+                    .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":[\"mock\",\"1.4\"]}\n")
+                    .unwrap();
+                line.clear();
+                // read the next request, then hang up without answering it
+                let _ = reader.read_line(&mut line);
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn all_attempts_errored_keeps_the_final_call_error() {
+        let url = spawn_flaky_server(1);
+        let config = ConfigBuilder::new().retry(0).build();
+        let client = Client::from_config(&url, config).unwrap();
+
+        match client.ping() {
+            Err(Error::AllAttemptsErrored(errors)) => assert_eq!(errors.len(), 1),
+            other => panic!("expected AllAttemptsErrored, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn all_attempts_errored_keeps_the_final_reconnect_error() {
+        let url = spawn_flaky_server(1);
+        let config = ConfigBuilder::new().retry(1).build();
+        let client = Client::from_config(&url, config).unwrap();
+
+        // attempt 1 fails the call, the reconnect then fails and exhausts the retries
+        match client.ping() {
+            Err(Error::AllAttemptsErrored(errors)) => assert_eq!(errors.len(), 2),
+            other => panic!("expected AllAttemptsErrored, got {:?}", other),
+        }
     }
 }
